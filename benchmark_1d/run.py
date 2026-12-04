@@ -4,6 +4,8 @@ from collections import Counter
 from functools import lru_cache
 import hashlib
 import json
+import math
+from time import perf_counter
 from pathlib import Path
 
 import numpy as np
@@ -160,7 +162,7 @@ def generate(model, codec, device, count, limit, seed, memory=None):
 
 def evaluate_candidates(proposals, codec, obs):
     results = []
-    seen = set()
+    seen = {}
     counts = Counter(proposed=len(proposals))
     for seq, logp in proposals:
         try:
@@ -173,9 +175,10 @@ def evaluate_candidates(proposals, codec, obs):
         # so different coefficient parameterizations can still be compared.
         grouping = (key, tuple(sorted(terms(gre))))
         if grouping in seen:
+            seen[grouping]['logp'] = max(seen[grouping]['logp'], logp)
             continue
-        seen.add(grouping)
         entry = dict(gre=gre, support=key, logp=logp)
+        seen[grouping] = entry
         try:
             residual, coeffs = obs.fit(gre)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError, KeyError, NameError):
@@ -187,8 +190,7 @@ def evaluate_candidates(proposals, codec, obs):
     return results, counts
 
 
-def outcomes(candidates, true_gre, true_coefficients):
-    best_model = max(candidates, key=lambda c: c['logp'], default=None)
+def outcomes(candidates, true_gre, true_coefficients, top_model_gre):
     truth = structure(true_gre)
     fitted = [c for c in candidates if 'score' in c]
     best = min(fitted, key=lambda c: c['score'], default=None)
@@ -198,10 +200,37 @@ def outcomes(candidates, true_gre, true_coefficients):
                        if same else (None, False))
     hit = len(selected.intersection(truth))
     return dict(structure_recovered=same, candidate_hit=any(c['support'] == truth for c in candidates),
-                model_first_recovered=bool(best_model and best_model['support'] == truth),
+                model_first_recovered=bool(top_model_gre and structure(top_model_gre) == truth),
                 term_precision=hit / len(selected) if selected else 0.0, term_recall=hit / len(truth),
                 term_f1=2 * hit / (len(selected) + len(truth)),
                 coefficient_relative_error=error, complete_recovered=complete, selected=best)
+
+
+def learning_rates(steps, peak):
+    warmup = max(1, math.ceil(0.05 * steps))
+    rates = [peak * step / warmup for step in range(1, warmup + 1)]
+    decay = steps - warmup
+    rates.extend(peak * (0.1 + 0.9 * (1 + math.cos(math.pi * step / decay)) / 2)
+                 for step in range(1, decay + 1))
+    return rates
+
+
+def feedback_sequences(candidates, codec, positions, limit):
+    eligible = []
+    supports = set()
+    for candidate in sorted((c for c in candidates if 'score' in c), key=lambda c: c['score']):
+        if candidate['support'] in supports:
+            continue
+        try:
+            seq = codec.encode(candidate['gre'])
+        except (ValueError, KeyError, RecursionError):
+            continue
+        if len(seq) <= positions:
+            supports.add(candidate['support'])
+            eligible.append(seq)
+            if len(eligible) == limit:
+                break
+    return eligible
 
 
 def benchmark(args):
@@ -224,13 +253,18 @@ def benchmark(args):
     audit_evaluation = {}
     for mode in args.paradigms:
         examples = [tuple(r['gre_ids']) for r, _ in ids['train']] if mode == 1 else corpus
-        schedule = scheduled_batches(len(examples), args.batch, args.steps, args.seed)
+        steps = args.steps if args.epochs is None else args.epochs * math.ceil(len(examples) / args.batch)
+        schedule = scheduled_batches(len(examples), args.batch, steps, args.seed)
+        rates = learning_rates(steps, args.lr)
         features = ([torch.from_numpy(observation(r, i).features()) for r, i in ids['train']]
                     if mode == 1 else None)
         audit_training[mode] = dict(schedule_sha256=digest(schedule), formula_order_sha256=digest(examples),
-                                    optimizer='AdamW', learning_rate=args.lr, batch_size=args.batch,
-                                    parameter_updates=args.steps, parameter_counts={}, shared_shapes_sha256={},
-                                    initialization_sha256={}, vocabulary_ids={})
+                                    optimizer='AdamW', peak_learning_rate=args.lr, batch_size=args.batch,
+                                    learning_rate_schedule_sha256=digest(rates), parameter_updates=steps,
+                                    examples_seen=sum(map(len, schedule)), distinct_examples_seen=len({i for batch in schedule for i in batch}),
+                                    seed=args.seed, parameter_counts={}, shared_shapes_sha256={},
+                                    initialization_sha256={}, vocabulary_ids={}, target_tokens={}, padded_target_slots={},
+                                    decoder_attention_pairs={}, training_seconds={})
         audit_evaluation[mode] = {}
         for name in NAMES:
             codec = codecs[name]
@@ -247,10 +281,20 @@ def benchmark(args):
             audit_training[mode]['parameter_counts'][name] = sum(p.numel() for p in model.parameters())
             optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
             encoded = [codec.encode(gre) for gre in examples]
+            lengths = [len(seq) - 1 for seq in encoded]
+            maxima = [max(lengths[i] for i in batch) for batch in schedule]
+            audit_training[mode]['target_tokens'][name] = sum(lengths[i] for batch in schedule for i in batch)
+            audit_training[mode]['padded_target_slots'][name] = sum(
+                len(batch) * length for batch, length in zip(schedule, maxima, strict=True))
+            audit_training[mode]['decoder_attention_pairs'][name] = sum(
+                len(batch) * length ** 2 for batch, length in zip(schedule, maxima, strict=True))
             loss = []
-            for batch in schedule:
+            started = perf_counter()
+            for batch, rate in zip(schedule, rates, strict=True):
+                optimizer.param_groups[0]['lr'] = rate
                 inputs = torch.stack([features[i] for i in batch]).to(args.device) if features is not None else None
                 loss.append(update(model, optimizer, [encoded[i] for i in batch], args.device, codec.size, inputs))
+            audit_training[mode]['training_seconds'][name] = perf_counter() - started
             state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
             torch.save(dict(model=state, vocabulary=codec.vocab, config=dict(
                 paradigm=mode, backbone=args.backbone, positions=args.positions, width=args.width,
@@ -259,7 +303,7 @@ def benchmark(args):
                 folder / 'checkpoint.pt')
             del optimizer
             results = []
-            for index, (row, i) in enumerate(ids['test']):
+            for index, (row, i) in enumerate(ids[args.evaluation_split]):
                 obs = observation(row, i)
                 model.load_state_dict(state)
                 model.eval()
@@ -268,29 +312,41 @@ def benchmark(args):
                 rounds = 1 if mode == 1 else args.rounds
                 target_optimizer = torch.optim.AdamW(model.parameters(), lr=args.feedback_lr) if mode == 3 else None
                 candidates, traces = [], []
+                top_model_gre = None
                 for round_id in range(rounds):
                     proposals = generate(model, codec, args.device, args.candidates, args.positions,
                                          args.seed + 1009 * index + round_id, memory)
+                    if round_id == 0:
+                        try:
+                            top_model_gre = tuple(codec.decode(max(proposals, key=lambda pair: pair[1])[0]))
+                        except (ValueError, KeyError, RecursionError):
+                            pass
                     scored, totals = evaluate_candidates(proposals, codec, obs)
                     candidates.extend(scored)
-                    elite = sorted((c for c in scored if 'score' in c), key=lambda c: c['score'])[:args.elite]
                     totals['feedback_updates'] = 0
-                    if mode == 3 and round_id < rounds - 1 and elite:
-                        update(model, target_optimizer, [codec.encode(c['gre']) for c in elite], args.device, codec.size)
-                        totals['feedback_updates'] = 1
+                    totals['feedback_examples'] = 0
+                    if mode == 3 and not args.no_feedback and round_id < rounds - 1:
+                        elite = feedback_sequences(scored, codec, args.positions, args.elite)
+                        if elite:
+                            update(model, target_optimizer, elite, args.device, codec.size)
+                            totals['feedback_updates'] = 1
+                            totals['feedback_examples'] = len(elite)
                     traces.append(dict(totals))
-                metrics = outcomes(candidates, tuple(row['gre_ids']), row['coefficients'][i])
+                metrics = outcomes(candidates, tuple(row['gre_ids']), row['coefficients'][i], top_model_gre)
                 selected = metrics['selected']
                 metrics['trajectory_relative_l2'] = (obs.rollout_error(selected['gre'], selected['coefficients'])
                                                      if selected else None)
                 results.append(dict(system=row['id'], simulation=row['simulation_ids'][i], rounds=traces, **metrics))
-            save(folder / 'results.json', dict(training_loss=loss, predictions=results))
+            save(folder / 'results.json', dict(evaluation_split=args.evaluation_split, training_loss=loss, predictions=results))
             audit_evaluation[mode][name] = {
+                'evaluation_split': args.evaluation_split,
                 'observation_order_sha256': digest([[r['system'], r['simulation']] for r in results]),
                 'rounds': rounds, 'proposals_per_round': args.candidates,
                 'actual_proposals': sum(t['proposed'] for r in results for t in r['rounds']),
                 'parsed': sum(t.get('parsed', 0) for r in results for t in r['rounds']),
                 'fitted': sum(t.get('fitted', 0) for r in results for t in r['rounds']),
+                'feedback_enabled': mode == 3 and not args.no_feedback,
+                'feedback_examples': sum(t['feedback_examples'] for r in results for t in r['rounds']),
                 'feedback_updates': sum(t['feedback_updates'] for r in results for t in r['rounds']),
                 'successful_rollouts': sum(r['trajectory_relative_l2'] is not None for r in results),
                 'structure_recovery_rate': sum(r['structure_recovered'] for r in results) / len(results),
@@ -303,7 +359,7 @@ def benchmark(args):
                 raise RuntimeError(f'Training mismatch in paradigm {mode}: {field}')
     save(args.out / 'audit-training.json', audit_training)
     for mode, group in audit_evaluation.items():
-        for key in ('observation_order_sha256', 'rounds', 'proposals_per_round', 'actual_proposals'):
+        for key in ('observation_order_sha256', 'rounds', 'proposals_per_round', 'actual_proposals', 'feedback_enabled'):
             if len({v[key] for v in group.values()}) != 1:
                 raise RuntimeError(f'Evaluation mismatch in paradigm {mode}: {key}')
     save(args.out / 'audit-evaluation.json', audit_evaluation)
@@ -348,10 +404,14 @@ def main():
     parser.add_argument('--positions', type=int, default=256)
     parser.add_argument('--width', type=int, default=64)
     parser.add_argument('--layers', type=int, default=2)
-    parser.add_argument('--steps', type=int, default=200)
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument('--steps', type=int, default=200)
+    budget.add_argument('--epochs', type=int)
+    parser.add_argument('--evaluation-split', choices=('validation', 'test'), default='validation')
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--candidates', type=int, default=32)
     parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--no-feedback', action='store_true', help='Keep paradigm 3 rounds and proposal budget without model updates')
     parser.add_argument('--elite', type=int, default=4)
     parser.add_argument('--lr', type=float, default=0.001)
     parser.add_argument('--feedback-lr', type=float, default=0.0001)
@@ -359,7 +419,7 @@ def main():
     args = parser.parse_args()
     if len(set(args.paradigms)) != len(args.paradigms) or min(
             args.width, args.layers, args.steps, args.batch, args.candidates,
-            args.rounds, args.elite, args.cpu_threads) < 1 or args.width % 8 or args.positions < 3:
+            args.rounds, args.elite, args.cpu_threads) < 1 or args.width % 8 or args.positions < 3 or (args.epochs is not None and args.epochs < 1):
         parser.error('Use a positive budget, distinct paradigms and a width divisible by eight')
     benchmark(args)
 
