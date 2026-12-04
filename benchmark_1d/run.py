@@ -18,6 +18,7 @@ from .coefficient_tokens import CoefficientCodec
 from .model import EquationModel
 from .observations import FRAMES, coefficient_error, read_observation, structure, terms
 from math_tokenizer.eqgpt.latex_codec import structure_to_latex
+from math_tokenizer.eqgpt.study3_corpus import paired_rows
 
 
 def digest(value):
@@ -96,6 +97,25 @@ def prepare(args):
         selected_observation_ids={k: [[row['id'], row['simulation_ids'][i]] for row, i in rows]
                                   for k, rows in ids.items()},
     )
+
+
+def pretraining_corpus(corpus, codecs, positions, seed, use_sat):
+    if not use_sat:
+        return corpus
+    augmented = []
+    for gre in corpus:
+        source = dict(source_id=digest(gre), gre_ids=gre)
+        expected = structure(gre)
+        for row in paired_rows(source, seed):
+            variant = tuple(row['gre_ids'])
+            if structure(variant) != expected:
+                raise ValueError('SAT changed the training skeleton')
+            for codec in codecs.values():
+                sequence = codec.encode(variant)
+                if len(sequence) > positions or tuple(codec.decode(sequence)) != variant:
+                    raise ValueError(f'SAT variant outside {codec.name} codec support: {variant}')
+            augmented.append(variant)
+    return augmented
 
 
 def make_model(args, size, mode, positions):
@@ -296,6 +316,12 @@ def benchmark(args):
         if longest > args.positions:
             raise ValueError(f'Coefficient supervision needs --positions >= {longest}')
         data_audit['longest_supervised_sequence'] = longest
+    if 3 in args.paradigms:
+        search_positions = args.positions if args.explicit_positions else 256
+        corpus = pretraining_corpus(corpus, codecs, search_positions, args.seed, not args.no_sat)
+        data_audit.update(pretraining_sat=not args.no_sat, pretraining_sequence_count=len(corpus),
+                          pretraining_distinct_sequences=len(set(corpus)),
+                          pretraining_sequence_sha256=digest(corpus))
     save(args.out / 'audit-data.json', data_audit)
     if args.audit_only:
         audit_observations(args, ids)
@@ -344,7 +370,8 @@ def benchmark(args):
             for value in model.state_dict().values():
                 init_digest.update(value.detach().cpu().numpy().tobytes())
             audit_training[mode]['initialization_sha256'][name] = init_digest.hexdigest()
-            audit_training[mode]['vocabulary_ids'][name] = codec.size
+            audit_training[mode]['vocabulary_ids'][name] = (
+                codec.skeleton.size + 14 if isinstance(codec, CoefficientCodec) else codec.size)
             audit_training[mode]['parameter_counts'][name] = sum(p.numel() for p in model.parameters())
             optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
             if isinstance(codec, CoefficientCodec):
@@ -397,6 +424,7 @@ def benchmark(args):
                 paradigm=mode, backbone=args.backbone, positions=positions, width=args.width,
                 layers=args.layers, model_vocab=size,
                 coefficient_tokens=isinstance(codec, CoefficientCodec),
+                pretraining_sequence_sha256=data_audit.get('pretraining_sequence_sha256') if mode == 3 else None,
                 formula_sha256=data_audit['formula_sha256'], split_sha256=data_audit['split_sha256'])),
                 folder / 'checkpoint.pt')
             del optimizer
@@ -528,6 +556,7 @@ def main():
     parser.add_argument('--candidates', type=int, default=32)
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--no-feedback', action='store_true', help='Keep paradigm 3 rounds and proposal budget without model updates')
+    parser.add_argument('--no-sat', action='store_true', help='Use unaugmented formula pretraining in paradigm 3')
     parser.add_argument('--elite', type=int, default=4)
     parser.add_argument('--lr', type=float, default=0.001)
     parser.add_argument('--feedback-lr', type=float, default=0.0001)
