@@ -67,6 +67,8 @@ class Observation:
         self.t, self.x, self.u, self.boundary = t, x, u, boundary
         self.derivatives = {(0, 0): u}
         self.columns = {}
+        self.time_spline = None
+        self.space_splines = {}
 
     def features(self):
         t, x, u = self.t, self.x, self.u
@@ -90,9 +92,13 @@ class Observation:
                 raise ValueError('Derivative beyond spline degree')
             values = self.u
             if nt:
-                values = make_interp_spline(self.t, values, k=5, axis=0)(self.t, nu=nt)
+                if self.time_spline is None:
+                    self.time_spline = make_interp_spline(self.t, values, k=5, axis=0)
+                values = self.time_spline(self.t, nu=nt)
             if nx:
-                values = make_interp_spline(self.x, values, k=5, axis=1)(self.x, nu=nx)
+                if nt not in self.space_splines:
+                    self.space_splines[nt] = make_interp_spline(self.x, values, k=5, axis=1)
+                values = self.space_splines[nt](self.x, nu=nx)
             self.derivatives[order] = values
         return self.derivatives[order]
 

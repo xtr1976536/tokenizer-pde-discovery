@@ -130,7 +130,13 @@ def make_model(args, size, mode, positions):
 
 
 def supervised_loss(model, sequences, device, vocabulary, features=None, invalid=(PAD, BOS)):
+    if isinstance(sequences, torch.Tensor):
+        return loss_on_batch(model, sequences, vocabulary, features, invalid)
     ids = pad_sequence([torch.as_tensor(seq, dtype=torch.long) for seq in sequences], batch_first=True).to(device)
+    return loss_on_batch(model, ids, vocabulary, features, invalid)
+
+
+def loss_on_batch(model, ids, vocabulary, features, invalid):
     memory = model.encode(features) if features is not None else None
     logits = model.decode(ids[:, :-1], memory, right_padded=True)[0][:, :, :vocabulary]
     logits[:, :, list(invalid)] = -torch.inf
@@ -153,11 +159,12 @@ def update(model, optimizer, sequences, device, vocabulary, features=None, inval
 @torch.inference_mode()
 def validation_loss(model, sequences, features, args, vocabulary, invalid):
     model.eval()
-    total = 0.0
+    total = torch.zeros((), device=args.device, dtype=torch.float64)
     for start in range(0, len(sequences), args.batch):
         batch = sequences[start:start + args.batch]
         inputs = features[start:start + args.batch].to(args.device)
-        total += float(supervised_loss(model, batch, args.device, vocabulary, inputs, invalid)) * len(batch)
+        total += supervised_loss(model, batch, args.device, vocabulary, inputs, invalid).double() * len(batch)
+    total = float(total)
     if not math.isfinite(total):
         raise RuntimeError('Nonfinite validation loss')
     return total / len(sequences)
@@ -177,7 +184,9 @@ def generate(model, codec, device, count, limit, seed, memory=None):
     model.eval()
     rng = torch.Generator(device=device).manual_seed(seed)
     invalid = codec.invalid_ids() if isinstance(codec, CoefficientCodec) else [PAD, BOS]
-    ids = torch.full((count, 1), BOS, dtype=torch.long, device=device)
+    ids = torch.full((count, limit), PAD, dtype=torch.long, device=device)
+    ids[:, 0] = BOS
+    end = 1
     finished = torch.zeros(count, dtype=torch.bool, device=device)
     scores = torch.zeros(count, device=device)
     cache = model.generation_cache(count, limit, memory)
@@ -186,19 +195,21 @@ def generate(model, codec, device, count, limit, seed, memory=None):
         offset = codec.offset
         remaining = torch.full((count,), -1, device=device, dtype=torch.long)
         classes = torch.arange(codec.size, device=device)[None, :]
+        sign = (classes == offset + 1) | (classes == offset + 2)
+        exp_sign = (classes == offset + 1) | (classes == offset + 3)
+        digits = classes >= offset + 4
+        skeleton = (classes <= offset) & (classes != EOS)
     for position in range(limit - 1):
-        logits = model.decode_step(ids[:, -1:], position, cache)[:, :codec.size]
+        logits = model.decode_step(ids[:, position:position + 1], position, cache)[:, :codec.size]
         logits[:, invalid] = -torch.inf
         if numeric:
             step = (-remaining).remainder(9)
             writing = remaining[:, None] > 0
-            sign = (classes == offset + 1) | (classes == offset + 2)
-            exp_sign = (classes == offset + 1) | (classes == offset + 3)
             field = torch.where(step[:, None] == 0, sign,
-                                torch.where(step[:, None] == 5, exp_sign, classes >= offset + 4))
+                                torch.where(step[:, None] == 5, exp_sign, digits))
             allowed = torch.where(writing, field,
                                   torch.where(remaining[:, None] == 0, classes == EOS,
-                                              (classes <= offset) & (classes != EOS)))
+                                              skeleton))
             logits.masked_fill_(~allowed, -torch.inf)
         logp = logits.log_softmax(-1)
         next_id = torch.multinomial(logp.exp(), 1, generator=rng)
@@ -207,7 +218,7 @@ def generate(model, codec, device, count, limit, seed, memory=None):
             started = next_id.squeeze(1).eq(offset).nonzero().flatten().tolist()
             if started:
                 counts = []
-                for seq in ids[started].tolist():
+                for seq in ids[started, :position + 1].tolist():
                     try:
                         counts.append(9 * len(terms(codec.skeleton.decode((*seq, EOS)))))
                     except (ValueError, KeyError, RecursionError):
@@ -216,11 +227,12 @@ def generate(model, codec, device, count, limit, seed, memory=None):
             remaining.sub_(remaining.gt(0).long())
         next_id[finished] = PAD
         finished |= next_id.squeeze(1).eq(EOS)
-        ids = torch.cat((ids, next_id), dim=1)
+        end = position + 2
+        ids[:, position + 1:end] = next_id
         if bool(finished.all()):
             break
     return [(tuple(token for token in seq if token != PAD), s / (len(seq) - seq.count(PAD) - 1))
-            for seq, s in zip(ids.tolist(), scores.tolist(), strict=True)]
+            for seq, s in zip(ids[:, :end].tolist(), scores.tolist(), strict=True)]
 
 
 def evaluate_candidates(proposals, codec, obs):
@@ -346,6 +358,11 @@ def benchmark(args):
         features = (torch.from_numpy(np.stack([observation(r, i).features() for r, i in ids['train']]))
                     if mode == 1 else None)
         early_stop = mode == 1 and args.patience > 0
+        per_epoch = math.ceil(len(examples) / args.batch)
+        validation_interval = args.validate_every_steps or per_epoch
+        min_updates = args.min_updates if args.min_updates is not None else args.min_epochs * per_epoch
+        if early_stop and min_updates > steps:
+            raise ValueError('Minimum updates exceed the training budget')
         dev_features = (torch.from_numpy(np.stack([observation(r, i).features() for r, i in ids['validation']]))
                         if early_stop else None)
         audit_training[mode] = dict(schedule_sha256=digest(schedule), formula_order_sha256=digest(examples),
@@ -356,7 +373,8 @@ def benchmark(args):
                                     initialization_sha256={}, vocabulary_ids={}, target_tokens={}, padded_target_slots={},
                                     decoder_attention_pairs={}, training_seconds={}, actual_updates={},
                                     actual_examples_seen={},
-                                    early_stopping=early_stop)
+                                    early_stopping=early_stop,
+                                    validation_interval_updates=validation_interval if early_stop else None)
         audit_evaluation[mode] = {}
         for name in NAMES:
             codec = supervised[name] if mode == 1 and coefficients_enabled else codecs[name]
@@ -386,26 +404,30 @@ def benchmark(args):
             history = []
             best_state = None
             best_loss = math.inf
+            best_step = None
             stale = 0
             if early_stop:
                 dev = [torch.tensor(codec.encode(tuple(r['gre_ids']), r['coefficients'][i])
                                     if isinstance(codec, CoefficientCodec) else codec.encode(tuple(r['gre_ids'])))
                        for r, i in ids['validation']]
+            # The shared schedule repeats entire passes over immutable examples.
+            # Keep one compact token table and cut each batch at its original maximum.
+            padded = pad_sequence(encoded, batch_first=True).to(args.device)
+            batch_widths = [1 + max(lengths[i] for i in batch) for batch in schedule]
             started = perf_counter()
-            per_epoch = math.ceil(len(examples) / args.batch)
             for step, (batch, rate) in enumerate(zip(schedule, rates, strict=True), 1):
                 optimizer.param_groups[0]['lr'] = rate
-                inputs = features[batch].to(args.device) if features is not None else None
-                loss.append(update(model, optimizer, [encoded[i] for i in batch], args.device, codec.size, inputs, invalid))
-                if early_stop and step % per_epoch == 0:
+                inputs = features[batch].to(args.device, non_blocking=True) if features is not None else None
+                loss.append(update(model, optimizer, padded[batch, :batch_widths[step - 1]], args.device, codec.size, inputs, invalid))
+                if early_stop and (step % validation_interval == 0 or step == steps):
                     metric = validation_loss(model, dev, dev_features, args, codec.size, invalid)
                     history.append(dict(step=step, loss=metric))
                     if metric < best_loss:
-                        best_loss, stale = metric, 0
+                        best_loss, stale, best_step = metric, 0, step
                         best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
                     else:
                         stale += 1
-                    if step // per_epoch >= args.min_epochs and stale >= args.patience:
+                    if step >= min_updates and stale >= args.patience:
                         break
             if best_state is not None:
                 model.load_state_dict(best_state)
@@ -424,20 +446,24 @@ def benchmark(args):
                 paradigm=mode, backbone=args.backbone, positions=positions, width=args.width,
                 layers=args.layers, model_vocab=size,
                 coefficient_tokens=isinstance(codec, CoefficientCodec),
+                selected_update=best_step if best_step is not None else len(loss),
                 pretraining_sequence_sha256=data_audit.get('pretraining_sequence_sha256') if mode == 3 else None,
                 formula_sha256=data_audit['formula_sha256'], split_sha256=data_audit['split_sha256'])),
                 folder / 'checkpoint.pt')
             del optimizer
+            # Feedback resets reuse one resident snapshot instead of copying weights from host.
+            search_state = ({key: value.to(args.device) for key, value in state.items()}
+                            if mode == 3 and not args.no_feedback else None)
             results = []
             for index, (row, i) in enumerate(ids[args.evaluation_split]):
                 obs = observation(row, i)
-                if mode == 3 and not args.no_feedback:
-                    model.load_state_dict(state)
+                if search_state is not None:
+                    model.load_state_dict(search_state)
                 model.eval()
                 with torch.inference_mode():
                     memory = model.encode(torch.from_numpy(obs.features())[None].to(args.device)) if mode == 1 else None
                 rounds = 1 if mode == 1 else args.rounds
-                target_optimizer = torch.optim.AdamW(model.parameters(), lr=args.feedback_lr) if mode == 3 else None
+                target_optimizer = torch.optim.AdamW(model.parameters(), lr=args.feedback_lr) if search_state is not None else None
                 candidates, traces = [], []
                 top_model_gre = None
                 top_coefficients = None
@@ -549,8 +575,11 @@ def main():
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument('--steps', type=int, default=200)
     budget.add_argument('--epochs', type=int)
-    parser.add_argument('--patience', type=int, default=0, help='Paradigm 1 validation-loss patience in epochs')
+    parser.add_argument('--patience', type=int, default=0, help='Paradigm 1 patience in validation checks')
     parser.add_argument('--min-epochs', type=int, default=1)
+    parser.add_argument('--validate-every-steps', type=int, default=0,
+                        help='Validate after this many optimizer updates; 0 uses epoch boundaries')
+    parser.add_argument('--min-updates', type=int, help='Minimum optimizer updates before early stopping')
     parser.add_argument('--evaluation-split', choices=('validation', 'test'), default='validation')
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--candidates', type=int, default=32)
@@ -565,9 +594,11 @@ def main():
     args.explicit_positions = args.positions is not None
     if args.positions is None:
         args.positions = 384 if 1 in args.paradigms and not args.structure_only else 256
-    if args.patience < 0 or args.min_epochs < 1 or (args.patience and (args.epochs is None or
-            args.min_epochs > args.epochs or args.smoke or 1 not in args.paradigms)):
-        parser.error('Early stopping requires paradigm 1, full validation and --epochs >= --min-epochs')
+    if (args.patience < 0 or args.min_epochs < 1 or args.validate_every_steps < 0
+            or (args.min_updates is not None and args.min_updates < 1)
+            or (args.patience and (1 not in args.paradigms or
+                (args.epochs is None and (not args.validate_every_steps or args.min_updates is None))))):
+        parser.error('Early stopping requires paradigm 1 and a valid epoch or update-based schedule')
     if len(set(args.paradigms)) != len(args.paradigms) or min(
             args.width, args.layers, args.steps, args.batch, args.candidates,
             args.rounds, args.elite, args.cpu_threads) < 1 or args.width % 8 or args.positions < 3 or (args.epochs is not None and args.epochs < 1):
