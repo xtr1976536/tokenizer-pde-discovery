@@ -48,6 +48,7 @@ class EquationModel(nn.Module):
     def __init__(self, width, layers, positions, vocabulary, backbone=None, frames=20, trajectory_features=False):
         super().__init__()
         heads = 8 if width >= 128 else 4
+        self.head_count = heads
         head_width = 64 if width >= 128 else width // heads
         environment = namespace(vocab_size=vocabulary, max_pos=positions, n_layers=layers,
                                 d_model=width, d_ff=2048 if width >= 128 else 4 * width,
@@ -74,20 +75,75 @@ class EquationModel(nn.Module):
         projected = self.conditioning['projection'](features)
         return self.conditioning['trajectory_encoder'](projected)
 
-    def decode(self, tokens, memory=None):
+    @staticmethod
+    def heads(values, count):
+        return values.unflatten(-1, (count, -1)).transpose(1, 2)
+
+    def decode(self, tokens, memory=None, *, right_padded=False):
         decoder = self.core.decoder
         positions = torch.arange(tokens.size(1), device=tokens.device)
         hidden = decoder.tgt_emb(tokens) + decoder.pos_emb(positions)
-        causal = torch.ones(tokens.size(1), tokens.size(1), device=tokens.device, dtype=torch.bool).triu(1)
-        mask = causal.unsqueeze(0) | tokens.eq(0).unsqueeze(1)
+        mask = None
+        if not right_padded:
+            causal = torch.ones(tokens.size(1), tokens.size(1), device=tokens.device, dtype=torch.bool).tril()
+            mask = causal & tokens.ne(0)[:, None, None, :]
         for index, layer in enumerate(decoder.layers):
-            hidden, _ = layer.dec_self_attn(hidden, hidden, hidden, mask)
+            attention = layer.dec_self_attn
+            heads = self.head_count
+            q = self.heads(attention.W_Q(hidden), heads)
+            k = self.heads(attention.W_K(hidden), heads)
+            v = self.heads(attention.W_V(hidden), heads)
+            context = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=right_padded)
+            hidden = attention.layernorm(hidden + attention.fc(context.transpose(1, 2).flatten(2)))
             if memory is not None:
                 cross_attention = self.conditioning['cross'][index]
                 conditioned, _ = cross_attention(hidden, memory, memory, need_weights=False)
                 hidden = self.conditioning['norm'][index](hidden + conditioned)
             hidden = layer.pos_ffn(hidden)
         return self.core.projection(hidden), hidden
+
+    def generation_cache(self, count, length, memory=None):
+        decoder = self.core.decoder
+        layers = []
+        for index, layer in enumerate(decoder.layers):
+            attention = layer.dec_self_attn
+            key = attention.W_K.weight.new_empty(count, self.head_count, length,
+                                                  attention.W_K.out_features // self.head_count)
+            value = attention.W_V.weight.new_empty(count, self.head_count, length,
+                                                    attention.W_V.out_features // self.head_count)
+            cross_kv = None
+            if memory is not None:
+                cross = self.conditioning['cross'][index]
+                width = cross.embed_dim
+                k, v = F.linear(memory, cross.in_proj_weight[width:], cross.in_proj_bias[width:]).chunk(2, dim=-1)
+                cross_kv = (self.heads(k, cross.num_heads), self.heads(v, cross.num_heads))
+            layers.append((key, value, cross_kv))
+        mask = torch.empty((count, 1, 1, length), dtype=torch.bool, device=decoder.tgt_emb.weight.device)
+        return layers, mask
+
+    def decode_step(self, token, position, cache):
+        decoder = self.core.decoder
+        hidden = decoder.tgt_emb(token) + decoder.pos_emb.weight[position]
+        layers, mask = cache
+        end = position + 1
+        mask[..., position] = token.ne(0).reshape(-1, 1, 1)
+        for index, (layer, (key, value, cross_kv)) in enumerate(zip(decoder.layers, layers, strict=True)):
+            attention = layer.dec_self_attn
+            q = self.heads(attention.W_Q(hidden), self.head_count)
+            key[:, :, position:end] = self.heads(attention.W_K(hidden), self.head_count)
+            value[:, :, position:end] = self.heads(attention.W_V(hidden), self.head_count)
+            context = F.scaled_dot_product_attention(q, key[:, :, :end], value[:, :, :end],
+                                                     attn_mask=mask[..., :end])
+            hidden = attention.layernorm(hidden + attention.fc(context.transpose(1, 2).flatten(2)))
+            if cross_kv is not None:
+                cross = self.conditioning['cross'][index]
+                width = cross.embed_dim
+                q = F.linear(hidden, cross.in_proj_weight[:width], cross.in_proj_bias[:width])
+                context = F.scaled_dot_product_attention(self.heads(q, cross.num_heads), *cross_kv)
+                conditioned = cross.out_proj(context.transpose(1, 2).flatten(2))
+                hidden = self.conditioning['norm'][index](hidden + conditioned)
+            hidden = layer.pos_ffn(hidden)
+        return self.core.projection(hidden[:, 0])
 
     def predict_coefficients(self, hidden, sequence, memory, term_tokens):
         mask = sequence.ne(0).unsqueeze(-1)

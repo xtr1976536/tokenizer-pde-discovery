@@ -1,5 +1,6 @@
 """Shared numerical scoring on the observed one-dimensional field."""
 from functools import lru_cache
+import math
 from pathlib import Path
 
 import h5py
@@ -186,11 +187,18 @@ def coefficient_error(predicted, values, truth, expected):
         expanded = sp.Add(*(weight * expression(term) for term, weight in zip(terms(gre), weights, strict=True)))
         result = {body: float(value) for body, value in expanded.as_coefficients_dict().items()}
         pivot = result.get(U.diff(T), result.get(U.diff(T, 2), 0.0))
-        return {key: value / pivot for key, value in result.items()} if pivot else {}
+        if not pivot or not math.isfinite(pivot):
+            return {}
+        result = {key: value / pivot for key, value in result.items()}
+        return result if all(map(math.isfinite, result.values())) else {}
     a, b = normalized(predicted, values), normalized(truth, expected)
     if not a or not b:
         return None, False
-    expected = np.array([b.get(k, 0) for k in a.keys() | b.keys()])
-    observed = np.array([a.get(k, 0) for k in a.keys() | b.keys()])
-    return float(np.linalg.norm(observed - expected) / np.linalg.norm(expected)), bool(
-        np.all(np.abs(observed - expected) <= np.maximum(0.01, 0.1 * np.abs(expected))))
+    keys = a.keys() | b.keys()
+    expected = [b.get(k, 0) for k in keys]
+    errors = [abs(a.get(k, 0) - value) for k, value in zip(keys, expected, strict=True)]
+    relative = math.hypot(*errors) / math.hypot(*expected)
+    if not math.isfinite(relative):
+        return None, False
+    return relative, all(error <= max(0.01, 0.1 * abs(value))
+                         for error, value in zip(errors, expected, strict=True))

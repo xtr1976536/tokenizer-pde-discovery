@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from .codecs import BOS, EOS, NAMES, PAD, build_codecs, validate_gre
+from .coefficient_tokens import CoefficientCodec
 from .model import EquationModel
 from .observations import FRAMES, coefficient_error, read_observation, structure, terms
 from math_tokenizer.eqgpt.latex_codec import structure_to_latex
@@ -97,9 +98,9 @@ def prepare(args):
     )
 
 
-def make_model(args, size, mode):
+def make_model(args, size, mode, positions):
     torch.manual_seed(args.seed)
-    model = EquationModel(args.width, args.layers, args.positions, size,
+    model = EquationModel(args.width, args.layers, positions, size,
                           args.backbone if mode == 1 else None, FRAMES, True)
     # The legacy trajectory model exposes a separate coefficient head.
     # Both modes in this benchmark fit coefficients with the same numerical scorer.
@@ -108,23 +109,38 @@ def make_model(args, size, mode):
     return model.to(args.device)
 
 
-def update(model, optimizer, sequences, device, vocabulary, features=None):
-    model.train()
-    ids = pad_sequence([torch.tensor(seq) for seq in sequences], batch_first=True).to(device)
+def supervised_loss(model, sequences, device, vocabulary, features=None, invalid=(PAD, BOS)):
+    ids = pad_sequence([torch.as_tensor(seq, dtype=torch.long) for seq in sequences], batch_first=True).to(device)
     memory = model.encode(features) if features is not None else None
-    logits = model.decode(ids[:, :-1], memory)[0][:, :, :vocabulary]
-    logits[:, :, [PAD, BOS]] = -torch.inf
+    logits = model.decode(ids[:, :-1], memory, right_padded=True)[0][:, :, :vocabulary]
+    logits[:, :, list(invalid)] = -torch.inf
     # Each equation has equal weight regardless of segmentation length.
     labels = ids[:, 1:]
     losses = F.cross_entropy(logits.transpose(1, 2), labels, ignore_index=PAD, reduction='none')
-    loss = (losses.sum(1) / labels.ne(PAD).sum(1)).mean()
+    return (losses.sum(1) / labels.ne(PAD).sum(1)).mean()
+
+
+def update(model, optimizer, sequences, device, vocabulary, features=None, invalid=(PAD, BOS)):
+    model.train()
+    loss = supervised_loss(model, sequences, device, vocabulary, features, invalid)
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
     optimizer.step()
-    if not torch.isfinite(loss):
-        raise RuntimeError('Nonfinite training loss')
     return float(loss.detach())
+
+
+@torch.inference_mode()
+def validation_loss(model, sequences, features, args, vocabulary, invalid):
+    model.eval()
+    total = 0.0
+    for start in range(0, len(sequences), args.batch):
+        batch = sequences[start:start + args.batch]
+        inputs = features[start:start + args.batch].to(args.device)
+        total += float(supervised_loss(model, batch, args.device, vocabulary, inputs, invalid)) * len(batch)
+    if not math.isfinite(total):
+        raise RuntimeError('Nonfinite validation loss')
+    return total / len(sequences)
 
 
 def scheduled_batches(count, batch, steps, seed):
@@ -140,17 +156,44 @@ def scheduled_batches(count, batch, steps, seed):
 def generate(model, codec, device, count, limit, seed, memory=None):
     model.eval()
     rng = torch.Generator(device=device).manual_seed(seed)
+    invalid = codec.invalid_ids() if isinstance(codec, CoefficientCodec) else [PAD, BOS]
     ids = torch.full((count, 1), BOS, dtype=torch.long, device=device)
     finished = torch.zeros(count, dtype=torch.bool, device=device)
     scores = torch.zeros(count, device=device)
-    if memory is not None:
-        memory = memory.expand(count, -1, -1)
-    for _ in range(limit - 1):
-        logits = model.decode(ids, memory)[0][:, -1, :codec.size]
-        logits[:, [PAD, BOS]] = -torch.inf
+    cache = model.generation_cache(count, limit, memory)
+    numeric = isinstance(codec, CoefficientCodec)
+    if numeric:
+        offset = codec.offset
+        remaining = torch.full((count,), -1, device=device, dtype=torch.long)
+        classes = torch.arange(codec.size, device=device)[None, :]
+    for position in range(limit - 1):
+        logits = model.decode_step(ids[:, -1:], position, cache)[:, :codec.size]
+        logits[:, invalid] = -torch.inf
+        if numeric:
+            step = (-remaining).remainder(9)
+            writing = remaining[:, None] > 0
+            sign = (classes == offset + 1) | (classes == offset + 2)
+            exp_sign = (classes == offset + 1) | (classes == offset + 3)
+            field = torch.where(step[:, None] == 0, sign,
+                                torch.where(step[:, None] == 5, exp_sign, classes >= offset + 4))
+            allowed = torch.where(writing, field,
+                                  torch.where(remaining[:, None] == 0, classes == EOS,
+                                              (classes <= offset) & (classes != EOS)))
+            logits.masked_fill_(~allowed, -torch.inf)
         logp = logits.log_softmax(-1)
         next_id = torch.multinomial(logp.exp(), 1, generator=rng)
         scores += torch.where(finished, 0.0, logp.gather(1, next_id).squeeze(1))
+        if numeric:
+            started = next_id.squeeze(1).eq(offset).nonzero().flatten().tolist()
+            if started:
+                counts = []
+                for seq in ids[started].tolist():
+                    try:
+                        counts.append(9 * len(terms(codec.skeleton.decode((*seq, EOS)))))
+                    except (ValueError, KeyError, RecursionError):
+                        counts.append(0)
+                remaining[started] = torch.tensor(counts, device=device) + 1
+            remaining.sub_(remaining.gt(0).long())
         next_id[finished] = PAD
         finished |= next_id.squeeze(1).eq(EOS)
         ids = torch.cat((ids, next_id), dim=1)
@@ -166,7 +209,12 @@ def evaluate_candidates(proposals, codec, obs):
     counts = Counter(proposed=len(proposals))
     for seq, logp in proposals:
         try:
-            gre = tuple(codec.decode(seq))
+            predicted = None
+            if isinstance(codec, CoefficientCodec):
+                gre, predicted = codec.decode_equation(seq)
+            else:
+                gre = codec.decode(seq)
+            gre = tuple(gre)
             key = structure(gre)
         except (ValueError, KeyError, RecursionError):
             continue
@@ -175,9 +223,12 @@ def evaluate_candidates(proposals, codec, obs):
         # so different coefficient parameterizations can still be compared.
         grouping = (key, tuple(sorted(terms(gre))))
         if grouping in seen:
-            seen[grouping]['logp'] = max(seen[grouping]['logp'], logp)
+            if logp > seen[grouping]['logp']:
+                seen[grouping]['logp'] = logp
             continue
         entry = dict(gre=gre, support=key, logp=logp)
+        if predicted is not None:
+            entry["decoded_coefficients"] = predicted
         seen[grouping] = entry
         try:
             residual, coeffs = obs.fit(gre)
@@ -236,6 +287,15 @@ def feedback_sequences(candidates, codec, positions, limit):
 def benchmark(args):
     args.out.mkdir(parents=True, exist_ok=False)
     codecs, corpus, ids, data_audit = prepare(args)
+    model_vocab = max(c.size for c in codecs.values())
+    supervised = {name: CoefficientCodec(codec, model_vocab) for name, codec in codecs.items()}
+    coefficients_enabled = 1 in args.paradigms and not args.structure_only
+    if coefficients_enabled:
+        longest = max(len(codec.encode(tuple(row['gre_ids']), row['coefficients'][i]))
+                      for codec in supervised.values() for rows in ids.values() for row, i in rows)
+        if longest > args.positions:
+            raise ValueError(f'Coefficient supervision needs --positions >= {longest}')
+        data_audit['longest_supervised_sequence'] = longest
     save(args.out / 'audit-data.json', data_audit)
     if args.audit_only:
         audit_observations(args, ids)
@@ -252,25 +312,32 @@ def benchmark(args):
     audit_training = {}
     audit_evaluation = {}
     for mode in args.paradigms:
+        positions = args.positions if mode == 1 or args.explicit_positions else 256
         examples = [tuple(r['gre_ids']) for r, _ in ids['train']] if mode == 1 else corpus
         steps = args.steps if args.epochs is None else args.epochs * math.ceil(len(examples) / args.batch)
         schedule = scheduled_batches(len(examples), args.batch, steps, args.seed)
         rates = learning_rates(steps, args.lr)
-        features = ([torch.from_numpy(observation(r, i).features()) for r, i in ids['train']]
+        features = (torch.from_numpy(np.stack([observation(r, i).features() for r, i in ids['train']]))
                     if mode == 1 else None)
+        early_stop = mode == 1 and args.patience > 0
+        dev_features = (torch.from_numpy(np.stack([observation(r, i).features() for r, i in ids['validation']]))
+                        if early_stop else None)
         audit_training[mode] = dict(schedule_sha256=digest(schedule), formula_order_sha256=digest(examples),
                                     optimizer='AdamW', peak_learning_rate=args.lr, batch_size=args.batch,
                                     learning_rate_schedule_sha256=digest(rates), parameter_updates=steps,
                                     examples_seen=sum(map(len, schedule)), distinct_examples_seen=len({i for batch in schedule for i in batch}),
                                     seed=args.seed, parameter_counts={}, shared_shapes_sha256={},
                                     initialization_sha256={}, vocabulary_ids={}, target_tokens={}, padded_target_slots={},
-                                    decoder_attention_pairs={}, training_seconds={})
+                                    decoder_attention_pairs={}, training_seconds={}, actual_updates={},
+                                    actual_examples_seen={},
+                                    early_stopping=early_stop)
         audit_evaluation[mode] = {}
         for name in NAMES:
-            codec = codecs[name]
+            codec = supervised[name] if mode == 1 and coefficients_enabled else codecs[name]
             folder = args.out / f'paradigm-{mode}' / name
             folder.mkdir(parents=True)
-            model = make_model(args, max(c.size for c in codecs.values()), mode)
+            size = max(model_vocab, codec.size)
+            model = make_model(args, size, mode, positions)
             named_shapes = [(key, list(value.shape)) for key, value in model.state_dict().items()]
             audit_training[mode]['shared_shapes_sha256'][name] = digest(named_shapes)
             init_digest = hashlib.sha256()
@@ -280,32 +347,64 @@ def benchmark(args):
             audit_training[mode]['vocabulary_ids'][name] = codec.size
             audit_training[mode]['parameter_counts'][name] = sum(p.numel() for p in model.parameters())
             optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-            encoded = [codec.encode(gre) for gre in examples]
+            if isinstance(codec, CoefficientCodec):
+                encoded = [torch.tensor(codec.encode(gre, row['coefficients'][i]))
+                           for gre, (row, i) in zip(examples, ids['train'], strict=True)]
+                invalid = codec.invalid_ids()
+            else:
+                encoded = [torch.tensor(codec.encode(gre)) for gre in examples]
+                invalid = (PAD, BOS)
             lengths = [len(seq) - 1 for seq in encoded]
-            maxima = [max(lengths[i] for i in batch) for batch in schedule]
-            audit_training[mode]['target_tokens'][name] = sum(lengths[i] for batch in schedule for i in batch)
-            audit_training[mode]['padded_target_slots'][name] = sum(
-                len(batch) * length for batch, length in zip(schedule, maxima, strict=True))
-            audit_training[mode]['decoder_attention_pairs'][name] = sum(
-                len(batch) * length ** 2 for batch, length in zip(schedule, maxima, strict=True))
             loss = []
+            history = []
+            best_state = None
+            best_loss = math.inf
+            stale = 0
+            if early_stop:
+                dev = [torch.tensor(codec.encode(tuple(r['gre_ids']), r['coefficients'][i])
+                                    if isinstance(codec, CoefficientCodec) else codec.encode(tuple(r['gre_ids'])))
+                       for r, i in ids['validation']]
             started = perf_counter()
-            for batch, rate in zip(schedule, rates, strict=True):
+            per_epoch = math.ceil(len(examples) / args.batch)
+            for step, (batch, rate) in enumerate(zip(schedule, rates, strict=True), 1):
                 optimizer.param_groups[0]['lr'] = rate
-                inputs = torch.stack([features[i] for i in batch]).to(args.device) if features is not None else None
-                loss.append(update(model, optimizer, [encoded[i] for i in batch], args.device, codec.size, inputs))
+                inputs = features[batch].to(args.device) if features is not None else None
+                loss.append(update(model, optimizer, [encoded[i] for i in batch], args.device, codec.size, inputs, invalid))
+                if early_stop and step % per_epoch == 0:
+                    metric = validation_loss(model, dev, dev_features, args, codec.size, invalid)
+                    history.append(dict(step=step, loss=metric))
+                    if metric < best_loss:
+                        best_loss, stale = metric, 0
+                        best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+                    else:
+                        stale += 1
+                    if step // per_epoch >= args.min_epochs and stale >= args.patience:
+                        break
+            if best_state is not None:
+                model.load_state_dict(best_state)
+            audit_training[mode]['actual_updates'][name] = len(loss)
             audit_training[mode]['training_seconds'][name] = perf_counter() - started
+            used = schedule[:len(loss)]
+            maxima = [max(lengths[i] for i in batch) for batch in used]
+            audit_training[mode]['actual_examples_seen'][name] = sum(map(len, used))
+            audit_training[mode]['target_tokens'][name] = sum(lengths[i] for batch in used for i in batch)
+            audit_training[mode]['padded_target_slots'][name] = sum(
+                len(batch) * length for batch, length in zip(used, maxima, strict=True))
+            audit_training[mode]['decoder_attention_pairs'][name] = sum(
+                len(batch) * length ** 2 for batch, length in zip(used, maxima, strict=True))
             state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
             torch.save(dict(model=state, vocabulary=codec.vocab, config=dict(
-                paradigm=mode, backbone=args.backbone, positions=args.positions, width=args.width,
-                layers=args.layers, model_vocab=max(c.size for c in codecs.values()),
+                paradigm=mode, backbone=args.backbone, positions=positions, width=args.width,
+                layers=args.layers, model_vocab=size,
+                coefficient_tokens=isinstance(codec, CoefficientCodec),
                 formula_sha256=data_audit['formula_sha256'], split_sha256=data_audit['split_sha256'])),
                 folder / 'checkpoint.pt')
             del optimizer
             results = []
             for index, (row, i) in enumerate(ids[args.evaluation_split]):
                 obs = observation(row, i)
-                model.load_state_dict(state)
+                if mode == 3 and not args.no_feedback:
+                    model.load_state_dict(state)
                 model.eval()
                 with torch.inference_mode():
                     memory = model.encode(torch.from_numpy(obs.features())[None].to(args.device)) if mode == 1 else None
@@ -313,12 +412,18 @@ def benchmark(args):
                 target_optimizer = torch.optim.AdamW(model.parameters(), lr=args.feedback_lr) if mode == 3 else None
                 candidates, traces = [], []
                 top_model_gre = None
+                top_coefficients = None
                 for round_id in range(rounds):
-                    proposals = generate(model, codec, args.device, args.candidates, args.positions,
+                    proposals = generate(model, codec, args.device, args.candidates, positions,
                                          args.seed + 1009 * index + round_id, memory)
                     if round_id == 0:
                         try:
-                            top_model_gre = tuple(codec.decode(max(proposals, key=lambda pair: pair[1])[0]))
+                            top_sequence = max(proposals, key=lambda pair: pair[1])[0]
+                            if isinstance(codec, CoefficientCodec):
+                                skeleton, top_coefficients = codec.decode_equation(top_sequence)
+                                top_model_gre = tuple(skeleton)
+                            else:
+                                top_model_gre = tuple(codec.decode(top_sequence))
                         except (ValueError, KeyError, RecursionError):
                             pass
                     scored, totals = evaluate_candidates(proposals, codec, obs)
@@ -326,18 +431,26 @@ def benchmark(args):
                     totals['feedback_updates'] = 0
                     totals['feedback_examples'] = 0
                     if mode == 3 and not args.no_feedback and round_id < rounds - 1:
-                        elite = feedback_sequences(scored, codec, args.positions, args.elite)
+                        elite = feedback_sequences(scored, codec, positions, args.elite)
                         if elite:
                             update(model, target_optimizer, elite, args.device, codec.size)
                             totals['feedback_updates'] = 1
                             totals['feedback_examples'] = len(elite)
                     traces.append(dict(totals))
                 metrics = outcomes(candidates, tuple(row['gre_ids']), row['coefficients'][i], top_model_gre)
+                if isinstance(codec, CoefficientCodec):
+                    raw_error, raw_complete = (coefficient_error(top_model_gre, top_coefficients,
+                        tuple(row['gre_ids']), row['coefficients'][i])
+                        if metrics['model_first_recovered'] else (None, False))
+                    metrics.update(model_first_decoded_coefficients=top_coefficients,
+                                   model_first_coefficient_relative_error=raw_error,
+                                   model_first_complete_recovered=raw_complete)
                 selected = metrics['selected']
                 metrics['trajectory_relative_l2'] = (obs.rollout_error(selected['gre'], selected['coefficients'])
                                                      if selected else None)
                 results.append(dict(system=row['id'], simulation=row['simulation_ids'][i], rounds=traces, **metrics))
-            save(folder / 'results.json', dict(evaluation_split=args.evaluation_split, training_loss=loss, predictions=results))
+            save(folder / 'results.json', dict(evaluation_split=args.evaluation_split, training_loss=loss,
+                                               validation_loss=history, predictions=results))
             audit_evaluation[mode][name] = {
                 'evaluation_split': args.evaluation_split,
                 'observation_order_sha256': digest([[r['system'], r['simulation']] for r in results]),
@@ -401,12 +514,15 @@ def main():
     parser.add_argument('--audit-only', action='store_true')
     parser.add_argument('--seed', type=int, default=525)
     parser.add_argument('--capacity', type=int, default=128)
-    parser.add_argument('--positions', type=int, default=256)
+    parser.add_argument('--positions', type=int)
+    parser.add_argument('--structure-only', action='store_true', help='Use the legacy skeleton-only target in paradigm 1')
     parser.add_argument('--width', type=int, default=64)
     parser.add_argument('--layers', type=int, default=2)
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument('--steps', type=int, default=200)
     budget.add_argument('--epochs', type=int)
+    parser.add_argument('--patience', type=int, default=0, help='Paradigm 1 validation-loss patience in epochs')
+    parser.add_argument('--min-epochs', type=int, default=1)
     parser.add_argument('--evaluation-split', choices=('validation', 'test'), default='validation')
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--candidates', type=int, default=32)
@@ -417,6 +533,12 @@ def main():
     parser.add_argument('--feedback-lr', type=float, default=0.0001)
     parser.add_argument('--cpu-threads', type=int, default=2)
     args = parser.parse_args()
+    args.explicit_positions = args.positions is not None
+    if args.positions is None:
+        args.positions = 384 if 1 in args.paradigms and not args.structure_only else 256
+    if args.patience < 0 or args.min_epochs < 1 or (args.patience and (args.epochs is None or
+            args.min_epochs > args.epochs or args.smoke or 1 not in args.paradigms)):
+        parser.error('Early stopping requires paradigm 1, full validation and --epochs >= --min-epochs')
     if len(set(args.paradigms)) != len(args.paradigms) or min(
             args.width, args.layers, args.steps, args.batch, args.candidates,
             args.rounds, args.elite, args.cpu_threads) < 1 or args.width % 8 or args.positions < 3 or (args.epochs is not None and args.epochs < 1):
